@@ -1,23 +1,18 @@
 """
 experiment_runner.py
 
-Version 0.2: A tiny, end-to-end backtest pipeline in a single file,
-now with a simple parameter sweep over lookback_days.
-
-Pipeline:
-  1. Load daily price data for a single ticker from Yahoo Finance.
-  2. Generate simple long-only signals:
-       - long (1) if today's close > close N days ago, else flat (0).
-  3. Run a minimal backtest (no costs, no leverage).
-  4. Compute a couple of basic performance stats.
-  5. Plot the equity curve (optional).
-  6. Sweep over multiple lookback_days values and save a comparison table.
+Version 0.3: A tiny, end-to-end backtest pipeline in a single file,
+now with:
+  - a buy-and-hold baseline strategy,
+  - a simple strategy_name routing mechanism,
+  - a parameter sweep over lookback_days,
+  - and a multi-strategy comparison on a single ticker/date range.
 """
 
 from __future__ import annotations
 
 import os
-from typing import List
+from typing import List, Dict, Any
 
 import pandas as pd
 import numpy as np
@@ -94,8 +89,19 @@ def load_price_data(
 
 
 # ---------------------------------------------------------------------
-# 2. Simple strategy: long if price > price N days ago
+# 2. Strategy signal generators
 # ---------------------------------------------------------------------
+def generate_signals_buy_and_hold(price_data: pd.DataFrame) -> pd.Series:
+    """
+    Simple baseline strategy:
+      - Always long (1.0) from the first day onward.
+
+    Returns a Series of positions (1.0) indexed by date.
+    """
+    signals = pd.Series(1.0, index=price_data.index, name="position_signal")
+    return signals
+
+
 def generate_signals_price_above_n_days_ago(
         price_data: pd.DataFrame,
         lookback_days: int,
@@ -140,6 +146,32 @@ def generate_signals_price_above_n_days_ago(
 
     signals.name = "position_signal"
     return signals
+
+
+def generate_signals_for_config(
+        price_data: pd.DataFrame,
+        config: dict,
+) -> pd.Series:
+    """
+    Dispatch to the appropriate strategy function based on config['strategy_name'].
+
+    Supported strategy_name values:
+      - 'buy_and_hold'
+      - 'price_above_n_days_ago'
+    """
+    strategy_name = config.get("strategy_name", "price_above_n_days_ago")
+
+    if strategy_name == "buy_and_hold":
+        return generate_signals_buy_and_hold(price_data)
+
+    if strategy_name == "price_above_n_days_ago":
+        lookback_days = config["lookback_days"]
+        return generate_signals_price_above_n_days_ago(price_data, lookback_days)
+
+    raise ValueError(
+        f"Unknown strategy_name '{strategy_name}'. "
+        "Supported values: 'buy_and_hold', 'price_above_n_days_ago'."
+    )
 
 
 # ---------------------------------------------------------------------
@@ -290,7 +322,7 @@ def run_experiment(
     """
     Orchestrate a single experiment:
       1. Load price data.
-      2. Generate signals using the simple strategy.
+      2. Generate signals using the appropriate strategy.
       3. Run the backtest.
       4. Summarize results.
       5. Plot the equity curve (optional).
@@ -300,12 +332,13 @@ def run_experiment(
     config : dict
         Dictionary containing experiment settings. Expected keys:
           - 'name'
+          - 'strategy_name'
           - 'ticker'
           - 'start_date'
           - 'end_date'
           - 'data_source'      (currently only 'yfinance' is supported)
           - 'initial_capital'
-          - 'lookback_days'
+          - 'lookback_days'    (only for some strategies)
     plot : bool, optional
         If True, plot the equity curve. Default is True.
     verbose : bool, optional
@@ -325,13 +358,16 @@ def run_experiment(
     end_date = config["end_date"]
     initial_capital = config.get("initial_capital", 10_000.0)
     lookback_days = config.get("lookback_days", 10)
+    strategy_name = config.get("strategy_name", "price_above_n_days_ago")
 
     if verbose:
         print(f"Running experiment: {name}")
         print(f"Ticker: {ticker}")
         print(f"Date range: {start_date} to {end_date}")
         print(f"Initial capital: {initial_capital:.2f}")
-        print(f"Strategy: long if Close > Close {lookback_days} days ago")
+        print(f"Strategy: {strategy_name}")
+        if strategy_name == "price_above_n_days_ago":
+            print(f"Lookback days: {lookback_days}")
         print("-" * 60)
 
     # 1. Load price data
@@ -341,13 +377,10 @@ def run_experiment(
     if verbose:
         print(f"Loaded {len(price_data)} rows of price data.")
 
-    # 2. Generate signals
+    # 2. Generate signals via the strategy router
     if verbose:
         print("Generating signals...")
-    signals = generate_signals_price_above_n_days_ago(
-        price_data=price_data,
-        lookback_days=lookback_days,
-    )
+    signals = generate_signals_for_config(price_data, config)
 
     # 3. Backtest
     if verbose:
@@ -387,7 +420,7 @@ def run_experiment(
 
 
 # ---------------------------------------------------------------------
-# 7. Parameter sweep over lookback_days
+# 7. Parameter sweep over lookback_days (for a single strategy)
 # ---------------------------------------------------------------------
 def sweep_lookback_values(
         base_config: dict,
@@ -436,22 +469,8 @@ def save_sweep_results(
         results_root: str = "results",
 ) -> str:
     """
-    Save the parameter sweep DataFrame as a CSV in the results folder.
+    Save a parameter sweep comparison DataFrame as a CSV in the results folder.
     Example path: results/{experiment_name}_lookback_sweep.csv
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Parameter sweep DataFrame.
-    experiment_name : str
-        Name of the base experiment (used in the filename).
-    results_root : str, optional
-        Root folder where results are stored. Default is 'results'.
-
-    Returns
-    -------
-    str
-        Full path to the saved CSV file.
     """
     os.makedirs(results_root, exist_ok=True)
 
@@ -464,10 +483,113 @@ def save_sweep_results(
 
 
 # ---------------------------------------------------------------------
-# 9. Simple config for Version 0.2
+# 9. Multi-strategy comparison on a single ticker/date range
+# ---------------------------------------------------------------------
+def compare_strategies_on_single_ticker(
+        base_config: dict,
+) -> pd.DataFrame:
+    """
+    Run a small set of strategy variants on the same ticker and date range.
+
+    For now, hard-code the following variants:
+      1. 'buy_and_hold'
+      2. 'price_above_n_days_ago' with lookback_days = 5
+      3. 'price_above_n_days_ago' with lookback_days = 10
+      4. 'price_above_n_days_ago' with lookback_days = 20
+
+    For each variant:
+      - copy base_config
+      - set 'strategy_name' and any strategy-specific params
+      - give it a human-readable 'name'
+      - call run_experiment(cfg, plot=False, verbose=False)
+      - collect summary metrics plus:
+          * 'strategy_name'
+          * 'lookback_days' (if applicable)
+
+    Return a DataFrame with one row per variant and columns including:
+      ['strategy_name', 'lookback_days', 'initial_equity',
+       'final_equity', 'total_return', 'max_drawdown'].
+    """
+    variants: List[Dict[str, Any]] = [
+        {
+            "strategy_name": "buy_and_hold",
+            "lookback_days": None,
+            "name": "cmp_buy_and_hold",
+        },
+        {
+            "strategy_name": "price_above_n_days_ago",
+            "lookback_days": 5,
+            "name": "cmp_price_above_5",
+        },
+        {
+            "strategy_name": "price_above_n_days_ago",
+            "lookback_days": 10,
+            "name": "cmp_price_above_10",
+        },
+        {
+            "strategy_name": "price_above_n_days_ago",
+            "lookback_days": 20,
+            "name": "cmp_price_above_20",
+        },
+    ]
+
+    rows = []
+
+    for v in variants:
+        cfg = dict(base_config)  # copy base config so we don't mutate it
+        cfg["strategy_name"] = v["strategy_name"]
+        cfg["name"] = v["name"]
+
+        if v["lookback_days"] is not None:
+            cfg["lookback_days"] = v["lookback_days"]
+
+        res = run_experiment(cfg, plot=False, verbose=False)
+        summary = res["summary"]
+
+        row = {
+            "strategy_name": cfg["strategy_name"],
+            "lookback_days": cfg.get("lookback_days", np.nan),
+        }
+        row.update(summary)
+        rows.append(row)
+
+    df = pd.DataFrame(rows)
+
+    # Sort by total_return descending for nicer viewing
+    if not df.empty and "total_return" in df.columns:
+        df = df.sort_values("total_return", ascending=False).reset_index(drop=True)
+
+    return df
+
+
+# ---------------------------------------------------------------------
+# 10. Save multi-strategy comparison results
+# ---------------------------------------------------------------------
+def save_strategy_comparison_results(
+        df: pd.DataFrame,
+        experiment_name: str,
+        results_root: str = "results",
+) -> str:
+    """
+    Save the multi-strategy comparison DataFrame as a CSV.
+    Example path: results/{experiment_name}_strategy_comparison.csv
+    """
+    os.makedirs(results_root, exist_ok=True)
+
+    filename = f"{experiment_name}_strategy_comparison.csv"
+    filepath = os.path.join(results_root, filename)
+
+    df.to_csv(filepath, index=False)
+
+    return filepath
+
+
+# ---------------------------------------------------------------------
+# 11. Simple config for Version 0.3
 # ---------------------------------------------------------------------
 config = {
-    "name": "v0_buy_if_price_above_10_days_ago",
+    "name": "v0_price_above_10_days_ago",
+    "strategy_name": "price_above_n_days_ago",
     "ticker": "AAPL",
     "start_date": "2020-01-01",
     "end_date": "2024-01-01",
@@ -481,16 +603,13 @@ if __name__ == "__main__":
     # 1) Run a single baseline experiment (with plotting and verbose output)
     results = run_experiment(config)
 
-    # 2) Run a small parameter sweep over lookback_days (no plots, silent)
-    lookbacks_to_test = [5, 10, 20, 50]
-    sweep_df = sweep_lookback_values(config, lookbacks_to_test)
+    # 2) Run a multi-strategy comparison on the same ticker/date range
+    print("\nComparing multiple strategies on the same ticker/date range...")
+    comparison_df = compare_strategies_on_single_ticker(config)
+    print(comparison_df)
 
-    print("\nParameter sweep over lookback_days:")
-    print(sweep_df)
-
-    # 3) Save the sweep results to the results/ folder
-    csv_path = save_sweep_results(
-        sweep_df,
+    csv_path = save_strategy_comparison_results(
+        comparison_df,
         experiment_name=config["name"],
     )
-    print(f"\nSaved parameter sweep results to: {csv_path}")
+    print(f"\nSaved multi-strategy comparison results to: {csv_path}")
